@@ -87,8 +87,18 @@ const MapboxNavigation: React.FC<MapboxNavigationProps> = (props) => {
     onCancelNavigation,
     onError,
     travelMode,
+    customizedRoute = false,
+    showUserName = false,
+    directionsResponse,
     ...rest
   } = props;
+
+  const directionsResponseJson =
+    typeof directionsResponse === 'string'
+      ? directionsResponse
+      : directionsResponse
+        ? JSON.stringify(directionsResponse)
+        : undefined;
 
   return (
     <View style={style}>
@@ -106,6 +116,9 @@ const MapboxNavigation: React.FC<MapboxNavigationProps> = (props) => {
         onArrive={(event) => onArrive?.(event.nativeEvent)}
         onCancelNavigation={(event) => onCancelNavigation?.(event.nativeEvent)}
         travelMode={travelMode}
+        customizedRoute={customizedRoute}
+        showUserName={showUserName}
+        directionsResponse={directionsResponseJson}
         {...rest}
       />
     </View>

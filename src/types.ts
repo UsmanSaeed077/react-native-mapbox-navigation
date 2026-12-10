@@ -102,6 +102,30 @@ export interface MapboxNavigationProps {
    */
   shouldSimulateRoute?: boolean;
 
+  /**
+   * When true, navigation uses `directionsResponse` from React Native and does not
+   * request a route from the Mapbox Directions API. Rerouting is also disabled.
+   * When false or omitted, the SDK requests the route from origin, destination, and waypoints.
+   * @Default false
+   */
+  customizedRoute?: boolean;
+
+  /**
+   * Draws a username beside each participant photo. The name stays on the right
+   * unless that would overlap another name, in which case it moves to the left.
+   * Photos stay centered either way. When false, only the photo is shown.
+   * @Default false
+   */
+  showUserName?: boolean;
+
+  /**
+   * Complete Mapbox Directions API response to navigate.
+   * Pass the JSON string or the response object. Used only when `customizedRoute` is true.
+   * The response must include the route geometry, legs, steps, maneuvers, distance,
+   * duration, banner instructions, voice instructions, and intersections.
+   */
+  directionsResponse?: string | Record<string, unknown>;
+
   onLocationChange?: (location: Location) => void;
   onRouteProgressChange?: (progress: RouteProgress) => void;
   onError?: (error: MapboxEvent) => void;

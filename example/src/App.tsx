@@ -3,31 +3,59 @@ import { Button, NativeModules, StyleSheet, Text, View } from 'react-native';
 import MapboxNavigation from '@pawan-pk/react-native-mapbox-navigation';
 import { useEffect, useRef, useState } from 'react';
 import useRandomUsers from './realTimeList';
+
 const { ParticipantsManager } = NativeModules;
-interface Coordinates {
-  latitude: number;
-  longitude: number;
-}
+const directionsResponse = require('./customDirectionsResponse.json');
+
+type SavedWaypoint = {
+  location: [number, number];
+  name: string;
+};
+
+const routePoints = (
+  (directionsResponse?.waypoints ?? []) as SavedWaypoint[]
+).map((waypoint) => ({
+  latitude: waypoint?.location?.[1] || 0,
+  longitude: waypoint?.location?.[0] || 0,
+  name: waypoint?.name || '',
+}));
+
+const firstPoint = routePoints[0];
+const lastPoint = routePoints[routePoints.length - 1];
+
+const startOrigin = {
+  latitude: firstPoint?.latitude ?? 0,
+  longitude: firstPoint?.longitude ?? 0,
+};
+
+const destination = {
+  latitude: lastPoint?.latitude || 0,
+  longitude: lastPoint?.longitude || 0,
+  title: lastPoint?.name || 'Destination',
+};
+
+const waypoints = routePoints?.slice(1, -1).map((point) => ({
+  latitude: point?.latitude || 0,
+  longitude: point?.longitude || 0,
+  name: point.name,
+  separatesLegs: true,
+}));
+
 export default function App() {
   const [navigating, setNavigating] = useState(false);
   const participants = useRandomUsers(); // This changes over time
-  const startOrigin: Coordinates = { latitude: 28.4212, longitude: 70.2989 };
-  const destination: Coordinates = { latitude: 31.5204, longitude: 74.3587 };
-  const waypoints: Coordinates[] = [];
-  const [delay, setDelay] = useState(false);
+
   // 🆕 keep track of last synced participants
   const lastParticipantsRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    const timer = setTimeout(() => setDelay(true), 100);
-    return () => clearTimeout(timer);
-  }, []);
   useEffect(() => {
     if (!ParticipantsManager) {
       console.error('❌ ParticipantsManager not found');
       return;
     }
+
     const serialized = JSON.stringify(participants);
+
     if (serialized !== lastParticipantsRef.current) {
       lastParticipantsRef.current = serialized;
       ParticipantsManager.updateParticipants(participants);
@@ -55,6 +83,8 @@ export default function App() {
 
   return (
     <MapboxNavigation
+      customizedRoute
+      directionsResponse={directionsResponse}
       startOrigin={startOrigin}
       destination={destination}
       waypoints={waypoints}
@@ -62,11 +92,12 @@ export default function App() {
       shouldSimulateRoute={false}
       showCancelButton={false}
       language="en"
-      distanceUnit={delay ? 'imperial' : 'metric'}
+      distanceUnit="imperial"
+      travelMode="driving"
       mute={true}
-      separateLegs={false}
       showsEndOfRouteFeedback={false}
       hideStatusView={false}
+      showUserName
       onCancelNavigation={() => {
         setNavigating(false);
       }}

@@ -116,6 +116,26 @@ class MapboxNavigationViewManager(private var reactContext: ReactApplicationCont
     }
   }
 
+  @ReactProp(name = "customizedRoute")
+  override fun setCustomizedRoute(view: MapboxNavigationView?, value: Boolean) {
+    view?.setCustomizedRoute(value)
+  }
+
+  @ReactProp(name = "showUserName")
+  override fun setShowUserName(view: MapboxNavigationView?, value: Boolean) {
+    view?.setShowUserName(value)
+  }
+
+  @ReactProp(name = "directionsResponse")
+  override fun setDirectionsResponse(view: MapboxNavigationView?, value: String?) {
+    view?.setDirectionsResponse(value)
+  }
+
+  @ReactProp(name = "shouldSimulateRoute")
+  override fun setShouldSimulateRoute(view: MapboxNavigationView?, value: Boolean) {
+    view?.setShouldSimulateRoute(value)
+  }
+
   companion object {
     const val NAME = "MapboxNavigationView"
   }

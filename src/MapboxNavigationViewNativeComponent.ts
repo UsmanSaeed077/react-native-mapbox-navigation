@@ -24,6 +24,9 @@ interface NativeProps extends ViewProps {
   showsEndOfRouteFeedback?: boolean;
   hideStatusView?: boolean;
   travelMode?: string;
+  customizedRoute?: boolean;
+  showUserName?: boolean;
+  directionsResponse?: string;
 }
 
 export default codegenNativeComponent<NativeProps>(

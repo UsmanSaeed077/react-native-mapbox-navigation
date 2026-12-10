@@ -10,12 +10,13 @@ if [ -z "$token" ]; then
   exit 1
 fi
 
-INFO_PLIST_PATH="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
-echo "Updating ${INFO_PLIST_PATH} with Mapbox token"
+# Info.plist reads this build setting. Xcode rewrites the built plist after
+# script phases, so the setting has to exist before that step.
+script_dir="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+token_config="${SRCROOT:-$script_dir}/MapboxToken.xcconfig"
+printf 'MAPBOX_ACCESS_TOKEN = %s\n' "$token" > "$token_config"
 
-if [ ! -f ${INFO_PLIST_PATH} ]; then
-  echo "error: Could not find Info.plist at ${INFO_PLIST_PATH}"
-  exit 1
+if [ -n "${TARGET_BUILD_DIR}" ] && [ -n "${INFOPLIST_PATH}" ] && [ -f "${TARGET_BUILD_DIR}/${INFOPLIST_PATH}" ]; then
+  echo "Updating ${TARGET_BUILD_DIR}/${INFOPLIST_PATH} with Mapbox token"
+  plutil -replace 'MBXAccessToken' -string "$token" "${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
 fi
-
-plutil -replace 'MBXAccessToken' -string "$token" "${INFO_PLIST_PATH}"
