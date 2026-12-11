@@ -18,6 +18,35 @@ buildscript {
     }
 }
 
+def mapboxDownloadsToken() {
+    def propertyToken = project.findProperty('MAPBOX_DOWNLOADS_TOKEN')
+    if (propertyToken instanceof CharSequence && propertyToken.toString().trim()) {
+        return propertyToken.toString().trim()
+    }
+    def envToken = System.getenv('MAPBOX_DOWNLOADS_TOKEN')
+    if (envToken?.trim()) {
+        return envToken.trim()
+    }
+    def netrc = new File(System.getProperty('user.home'), '.netrc')
+    if (!netrc.isFile()) {
+        return ''
+    }
+    def machine = null
+    def password = ''
+    netrc.eachLine { line ->
+        def parts = line.trim().split(/\s+/)
+        if (!parts) {
+            return
+        }
+        if (parts[0] == 'machine' && parts.length > 1) {
+            machine = parts[1]
+        } else if (machine == 'api.mapbox.com' && parts[0] == 'password' && parts.length > 1) {
+            password = parts[1]
+        }
+    }
+    return password
+}
+
 allprojects {
     repositories {
         maven {
@@ -29,10 +58,11 @@ allprojects {
                 // Do not change the username below.
                 // This should always be `mapbox` (not your username).
                   username = "mapbox"
-                  // Use the secret token you stored in gradle.properties as the password
-                  password = project.hasProperty('MAPBOX_DOWNLOADS_TOKEN') ?: System.getenv('MAPBOX_DOWNLOADS_TOKEN')
+                  // findProperty returns the token. hasProperty is only a boolean,
+                  // so using it here made the Maven password the string "true".
+                  password = mapboxDownloadsToken()
                 if (password == null || password == "") {
-                    throw new GradleException("MAPBOX_DOWNLOADS_TOKEN isn't set. Set it to the project properties or to the enviroment variables.")
+                    throw new GradleException("MAPBOX_DOWNLOADS_TOKEN isn't set. Set it to the project properties, the environment, or ~/.netrc for api.mapbox.com.")
                 }
           }
         }

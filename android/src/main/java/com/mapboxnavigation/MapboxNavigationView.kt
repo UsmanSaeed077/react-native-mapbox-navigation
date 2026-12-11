@@ -183,6 +183,8 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   private var navigationStartRequested = false
   private var primaryNavigationRoute: NavigationRoute? = null
   private var savedDriveRoute: NavigationRoute? = null
+  private var savedDriveGeometry: String? = null
+  private var savedDrivePrecision: Int = 6
   private var guidingOnConnector = false
   private var awaitingConnectorDecision = false
   private var savedDriveActive = false
@@ -910,53 +912,56 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   private fun useCustomDirectionsResponse(coordinates: List<Point>, json: String) {
-    if (!shouldSimulateRoute) {
-      // The connector request is the slow part. Start it from the last fix
-      // before the saved route is parsed, and keep the trip session running so
-      // a fresher fix can still make the near/far decision.
-      cachedUserPoint()?.let { decideConnectorFrom(it) }
-      if (!connectorDecisionStarted) {
-        awaitingConnectorDecision = true
-        removeCallbacks(gpsWatchdog)
-        postDelayed(gpsWatchdog, 12_000L)
-      }
-      if (!tripSessionStarted) {
-        mapboxNavigation?.startTripSession(withForegroundService = true)
-        tripSessionStarted = true
-      }
-    }
     thread(name = "CustomDirectionsRoute") {
       try {
         val directionsResponse = DirectionsResponse.fromJson(json)
-        val geometries = listOf(
-          DirectionsCriteria.GEOMETRY_POLYLINE6,
-          DirectionsCriteria.GEOMETRY_POLYLINE
-        )
-        var routes: List<NavigationRoute>? = null
-        var lastError: Throwable? = null
-        for (geometry in geometries) {
-          try {
-            routes = NavigationRoute.create(
-              directionsResponse,
-              routeOptions(coordinates, geometry, refreshRoute = false),
-              RouterOrigin.Custom()
-            )
-            break
-          } catch (error: Throwable) {
-            lastError = error
+        val route = directionsResponse.routes()?.firstOrNull()
+          ?: throw IllegalStateException("directionsResponse does not contain a route")
+        val encoded = route.geometry().orEmpty()
+        val reference = directionsResponse.waypoints()?.firstOrNull()?.location() ?: origin
+        val precision = route.routeOptions()?.geometries()?.let { format ->
+          if (format == DirectionsCriteria.GEOMETRY_POLYLINE) 5 else 6
+        } ?: geometryPrecision(encoded, reference)
+        if (encoded.isNotBlank()) {
+          post {
+            savedDriveGeometry = encoded
+            savedDrivePrecision = precision
+            drawPrimaryRouteLine()
           }
         }
-        val resolvedRoutes = routes
-        if (resolvedRoutes.isNullOrEmpty()) {
-          throw lastError ?: IllegalStateException("directionsResponse does not contain a route")
+        // Parse only after the geometry precision and the response waypoints
+        // match. A mismatched request makes libnavigator throw inside
+        // parseDirectionsResponse and that exception kills the process.
+        // The trip session stays off until this returns, so the parser is not
+        // using libnavigator while guidance is already running.
+        val options = savedRouteOptions(directionsResponse, coordinates, geometryFormat(precision))
+        val routes = NavigationRoute.create(
+          directionsResponse,
+          options,
+          RouterOrigin.Custom()
+        )
+        if (routes.isEmpty()) {
+          throw IllegalStateException("directionsResponse does not contain a route")
         }
         post {
-          savedDriveRoute = resolvedRoutes.first()
+          savedDriveRoute = routes.first()
           drawPrimaryRouteLine()
+          if (!shouldSimulateRoute && !tripSessionStarted) {
+            mapboxNavigation?.startTripSession(withForegroundService = true)
+            tripSessionStarted = true
+          }
           if (shouldSimulateRoute) {
             mapboxNavigation?.setRerouteEnabled(false)
-            setRouteAndStartNavigation(resolvedRoutes)
+            setRouteAndStartNavigation(routes)
             return@post
+          }
+          if (!connectorDecisionStarted) {
+            cachedUserPoint()?.let { decideConnectorFrom(it) }
+          }
+          if (!connectorDecisionStarted) {
+            awaitingConnectorDecision = true
+            removeCallbacks(gpsWatchdog)
+            postDelayed(gpsWatchdog, 12_000L)
           }
           when {
             guidingOnConnector || savedDriveActive -> drawPrimaryRouteLine()
@@ -966,11 +971,97 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
           }
         }
       } catch (error: Throwable) {
+        Log.e("MapboxNavigation", "Saved route: ${error.message}", error)
         post {
           reportStartupProblem(error.message ?: "Unable to read directionsResponse")
         }
       }
     }
+  }
+
+  /**
+   * The precision whose first point sits on the saved route's first waypoint.
+   * Decoding with the other precision still returns coordinates, and passing
+   * that precision to the native parser crashes this SDK build.
+   */
+  private fun geometryPrecision(encoded: String, reference: Point?): Int {
+    var bestPrecision = 6
+    var bestDistance = Float.MAX_VALUE
+    var found = false
+    for (precision in intArrayOf(6, 5)) {
+      val first = runCatching { LineString.fromPolyline(encoded, precision) }
+        .getOrNull()
+        ?.coordinates()
+        ?.firstOrNull() ?: continue
+      if (first.latitude() !in -90.0..90.0 || first.longitude() !in -180.0..180.0) {
+        continue
+      }
+      val distance = if (reference == null) {
+        0f
+      } else {
+        val result = FloatArray(1)
+        Location.distanceBetween(
+          first.latitude(),
+          first.longitude(),
+          reference.latitude(),
+          reference.longitude(),
+          result
+        )
+        result[0]
+      }
+      if (!found || distance < bestDistance) {
+        found = true
+        bestDistance = distance
+        bestPrecision = precision
+        if (reference == null) {
+          break
+        }
+      }
+    }
+    return bestPrecision
+  }
+
+  private fun geometryFormat(precision: Int): String {
+    return if (precision == 5) {
+      DirectionsCriteria.GEOMETRY_POLYLINE
+    } else {
+      DirectionsCriteria.GEOMETRY_POLYLINE6
+    }
+  }
+
+  /**
+   * Options taken from the saved response. Rebuilding them from the screen
+   * waypoints asks the native parser for a different route than the JSON holds.
+   */
+  private fun savedRouteOptions(
+    response: DirectionsResponse,
+    fallbackCoordinates: List<Point>,
+    geometryFormat: String
+  ): RouteOptions {
+    val embedded = response.routes()?.firstOrNull()?.routeOptions()
+    if (embedded != null) {
+      return embedded.toBuilder().enableRefresh(false).geometries(geometryFormat).build()
+    }
+    val points = response.waypoints()?.mapNotNull { it.location() }.orEmpty()
+      .ifEmpty { fallbackCoordinates }
+    val names = response.waypoints()?.map { it.name() ?: "" }.orEmpty()
+      .ifEmpty { List(points.size) { "" } }
+    return RouteOptions.builder()
+      .coordinatesList(points)
+      .waypointIndicesList(points.indices.toList())
+      .waypointNamesList(names)
+      .overview(DirectionsCriteria.OVERVIEW_FULL)
+      .geometries(geometryFormat)
+      .profile(travelMode)
+      .language(locale.language)
+      .steps(true)
+      .continueStraight(true)
+      .roundaboutExits(true)
+      .voiceInstructions(true)
+      .bannerInstructions(true)
+      .voiceUnits(distanceUnit)
+      .enableRefresh(false)
+      .build()
   }
 
   private fun drawPrimaryRouteLine() {
@@ -980,13 +1071,20 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     val style = binding.mapView.getMapboxMap().getStyle() ?: return
     val driveGeometry =
       if (customizedRoute) {
-        savedDriveRoute?.directionsRoute?.geometry()
+        savedDriveRoute?.directionsRoute?.geometry() ?: savedDriveGeometry
       } else {
         primaryNavigationRoute?.directionsRoute?.geometry()
       }
     drawRouteMarkers()
     if (!driveGeometry.isNullOrBlank()) {
-      drawRouteGeometry(style, driveGeometry, ROUTE_SOURCE_ID, ROUTE_LAYER_ID, dashed = false)
+      drawRouteGeometry(
+        style,
+        driveGeometry,
+        ROUTE_SOURCE_ID,
+        ROUTE_LAYER_ID,
+        dashed = false,
+        precision = if (customizedRoute) savedDrivePrecision else null
+      )
     }
     if (customizedRoute && guidingOnConnector) {
       val connectorGeometry = primaryNavigationRoute?.directionsRoute?.geometry()
@@ -1010,9 +1108,10 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     encoded: String,
     sourceId: String,
     layerId: String,
-    dashed: Boolean
+    dashed: Boolean,
+    precision: Int? = null
   ) {
-    val line = decodeRouteLine(encoded) ?: return
+    val line = decodeRouteLine(encoded, precision) ?: return
     val existingSource = style.getSourceAs<GeoJsonSource>(sourceId)
     if (existingSource == null) {
       style.addSource(geoJsonSource(sourceId) { geometry(line) })
@@ -1149,18 +1248,19 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     }
   }
 
-  private fun decodeRouteLine(encoded: String): LineString? {
-    return try {
-      LineString.fromPolyline(encoded, 6)
-    } catch (error: Throwable) {
+  private fun decodeRouteLine(encoded: String, precision: Int? = null): LineString? {
+    val precisions = if (precision != null) intArrayOf(precision) else intArrayOf(6, 5)
+    var lastError: Throwable? = null
+    for (value in precisions) {
       try {
-        LineString.fromPolyline(encoded, 5)
-      } catch (fallback: Throwable) {
-        Log.e("MapboxNavigation", "Route geometry: ${fallback.message}", error)
-        sendErrorToReact(fallback.message ?: "Unable to draw the route line")
-        null
+        return LineString.fromPolyline(encoded, value)
+      } catch (error: Throwable) {
+        lastError = error
       }
     }
+    Log.e("MapboxNavigation", "Route geometry: ${lastError?.message}", lastError)
+    sendErrorToReact(lastError?.message ?: "Unable to draw the route line")
+    return null
   }
 
   private fun clearPrimaryRouteLine() {
