@@ -163,6 +163,13 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     private const val ROUTE_CASING_COLOR = "#2F7AC6"
     private const val ROUTE_MARKER_LAYER_ID = "route-marker-layer"
     private const val ORIGIN_ARRIVAL_METERS = 50f
+    private const val FINAL_ARRIVAL_METERS = 50.0
+    /** Share of the route the puck must drive before a nearby destination can finish the trip. */
+    private const val MIN_ROUTE_COVERED = 0.85
+    /** A single progress jump this large, before the route is underway, is a round-trip snap. */
+    private const val ARRIVAL_PROGRESS_JUMP = 0.5
+    private const val ARRIVAL_MIN_STEP_METERS = 2.0
+    private const val ARRIVAL_MAX_STEP_METERS = 1500.0
     private const val AVATAR_SIZE = 180
     private const val MAX_USERNAME_CHARS = 20
     private const val USERNAME_TEXT_SIZE = 40f
@@ -217,6 +224,20 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   private var lastJsLatitude = Double.NaN
   private var lastJsLongitude = Double.NaN
   private var lastJsProgressAtMs = 0L
+  private var activeRouteMeters = 0.0
+  private var arrivalTraveledMeters = 0.0
+  private var arrivalLastLat = Double.NaN
+  private var arrivalLastLng = Double.NaN
+  private var arrivalAnchorLat = Double.NaN
+  private var arrivalAnchorLng = Double.NaN
+  private var arrivalLastBearing = Double.NaN
+  private var gradualFraction = 0.0
+  private var routeDistanceTraveled = 0.0
+  private var latestDistanceRemaining = Double.NaN
+  private var lastFractionSample = -1.0
+  private var progressSnappedAtStart = false
+  private var finalLegIndex = 0
+  private var finalArrivalEmitted = false
   private val autoResumeRunnable = Runnable {
     if (!cameraIsFollowing && userPausedFollow) {
       navigationCamera.requestNavigationCameraToFollowing()
@@ -436,6 +457,8 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
           location = enhancedLocation,
           keyPoints = locationMatcherResult.keyPoints,
         )
+        recordArrivalMovement(enhancedLocation.latitude, enhancedLocation.longitude)
+        maybeEmitRouteCompletion(enhancedLocation.latitude, enhancedLocation.longitude)
 
         if (awaitingConnectorDecision) {
           awaitingConnectorDecision = false
@@ -507,6 +530,8 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
 
   /** Gets notified with progress along the currently active route. */
   private val routeProgressObserver = RouteProgressObserver { routeProgress ->
+    noteRouteProgress(routeProgress)
+    maybeEmitRouteCompletion(arrivalLastLat, arrivalLastLng)
     // update the camera position to account for the progressed fragment of the route
     if (routeProgress.fractionTraveled.toDouble() != 0.0) {
       viewportDataSource.onRouteProgressChanged(routeProgress)
@@ -813,7 +838,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     object : ArrivalObserver {
 
       override fun onWaypointArrival(routeProgress: RouteProgress) {
-        onArrival(routeProgress)
+        // Intermediate stops stay inside the trip. onArrive means the route is finished.
       }
 
       override fun onNextRouteLegStart(routeLegProgress: RouteLegProgress) {
@@ -825,19 +850,172 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
           startSavedDrive(followUser = true)
           return
         }
-        onArrival(routeProgress)
+        noteRouteProgress(routeProgress)
+        maybeEmitRouteCompletion(
+          arrivalLastLat,
+          arrivalLastLng,
+          sdkReportsFinalArrival = true
+        )
       }
     }
 
-  private fun onArrival(routeProgress: RouteProgress) {
-    val leg = routeProgress.currentLegProgress
-    if (leg != null) {
-      val event = Arguments.createMap()
-      event.putInt("index", leg.legIndex)
-      event.putDouble("latitude", leg.legDestination?.location?.latitude() ?: 0.0)
-      event.putDouble("longitude", leg.legDestination?.location?.longitude() ?: 0.0)
-      context.getJSModule(RCTEventEmitter::class.java).receiveEvent(id, "onArrive", event)
+  /**
+   * A round trip starts on the destination coordinate. Proximity alone would
+   * finish the drive before the rest of the route is driven. Route progress
+   * that advances in small steps is the distance traveled; a jump to the end
+   * at the start is ignored.
+   */
+  private fun resetArrivalProgress(route: NavigationRoute) {
+    activeRouteMeters = route.directionsRoute.distance()
+    arrivalTraveledMeters = 0.0
+    arrivalLastLat = Double.NaN
+    arrivalLastLng = Double.NaN
+    arrivalAnchorLat = Double.NaN
+    arrivalAnchorLng = Double.NaN
+    arrivalLastBearing = Double.NaN
+    gradualFraction = 0.0
+    routeDistanceTraveled = 0.0
+    latestDistanceRemaining = Double.NaN
+    lastFractionSample = -1.0
+    progressSnappedAtStart = false
+    finalLegIndex = (route.directionsRoute.legs()?.size ?: 1) - 1
+    finalArrivalEmitted = false
+  }
+
+  private fun noteRouteProgress(routeProgress: RouteProgress) {
+    if (guidingOnConnector || finalArrivalEmitted || activeRouteMeters <= 0.0) {
+      return
     }
+    val traveled = routeProgress.distanceTraveled.toDouble()
+    val remaining = routeProgress.distanceRemaining.toDouble()
+    val reportedTotal = traveled + remaining
+    val tolerance = Math.max(30.0, activeRouteMeters * 0.25)
+    if (Math.abs(reportedTotal - activeRouteMeters) > tolerance) {
+      return
+    }
+    val fraction = routeProgress.fractionTraveled.toDouble().coerceIn(0.0, 1.0)
+    if (lastFractionSample < 0.0) {
+      lastFractionSample = fraction
+      progressSnappedAtStart = fraction >= ARRIVAL_PROGRESS_JUMP
+      if (!progressSnappedAtStart) {
+        latestDistanceRemaining = remaining
+        routeDistanceTraveled = traveled
+      }
+      return
+    }
+    val delta = fraction - lastFractionSample
+    lastFractionSample = fraction
+    if (progressSnappedAtStart) {
+      return
+    }
+    if (delta >= ARRIVAL_PROGRESS_JUMP && gradualFraction < 0.5) {
+      progressSnappedAtStart = true
+      return
+    }
+    if (delta > 0.0 && delta < ARRIVAL_PROGRESS_JUMP) {
+      gradualFraction += delta
+    }
+    if (traveled > routeDistanceTraveled) {
+      routeDistanceTraveled = traveled
+    }
+    latestDistanceRemaining = remaining
+  }
+
+  private fun recordArrivalMovement(latitude: Double, longitude: Double) {
+    arrivalLastLat = latitude
+    arrivalLastLng = longitude
+    if (guidingOnConnector) {
+      return
+    }
+    if (arrivalAnchorLat.isNaN()) {
+      arrivalAnchorLat = latitude
+      arrivalAnchorLng = longitude
+      return
+    }
+    val step = distanceMeters(arrivalAnchorLat, arrivalAnchorLng, latitude, longitude)
+    if (step < ARRIVAL_MIN_STEP_METERS) {
+      return
+    }
+    val bearing = bearingDegrees(arrivalAnchorLat, arrivalAnchorLng, latitude, longitude)
+    if (!arrivalLastBearing.isNaN()) {
+      var turn = Math.abs(bearing - arrivalLastBearing)
+      if (turn > 180.0) {
+        turn = 360.0 - turn
+      }
+      // A short reversal is GPS jitter, not progress along the route.
+      if (turn > 100.0 && step < 30.0) {
+        arrivalLastBearing = bearing
+        arrivalAnchorLat = latitude
+        arrivalAnchorLng = longitude
+        return
+      }
+    }
+    if (step <= ARRIVAL_MAX_STEP_METERS) {
+      arrivalTraveledMeters += step
+    }
+    arrivalLastBearing = bearing
+    arrivalAnchorLat = latitude
+    arrivalAnchorLng = longitude
+  }
+
+  private fun bearingDegrees(
+    lat1: Double,
+    lng1: Double,
+    lat2: Double,
+    lng2: Double
+  ): Double {
+    val lat1Rad = Math.toRadians(lat1)
+    val lat2Rad = Math.toRadians(lat2)
+    val lngDelta = Math.toRadians(lng2 - lng1)
+    val y = Math.sin(lngDelta) * Math.cos(lat2Rad)
+    val x =
+      Math.cos(lat1Rad) * Math.sin(lat2Rad) -
+        Math.sin(lat1Rad) * Math.cos(lat2Rad) * Math.cos(lngDelta)
+    return (Math.toDegrees(Math.atan2(y, x)) + 360.0) % 360.0
+  }
+
+  private fun maybeEmitRouteCompletion(
+    latitude: Double,
+    longitude: Double,
+    sdkReportsFinalArrival: Boolean = false
+  ) {
+    if (finalArrivalEmitted || guidingOnConnector) {
+      return
+    }
+    val total = activeRouteMeters
+    val destinationPoint = destination
+    if (total <= 0.0 || destinationPoint == null) {
+      return
+    }
+    val coveredByProgress =
+      !progressSnappedAtStart &&
+        (gradualFraction >= MIN_ROUTE_COVERED ||
+          routeDistanceTraveled >= total * MIN_ROUTE_COVERED)
+    val remainingDone =
+      !latestDistanceRemaining.isNaN() && latestDistanceRemaining <= FINAL_ARRIVAL_METERS
+    val progressDone = coveredByProgress && (remainingDone || sdkReportsFinalArrival)
+    val nearDestination =
+      !latitude.isNaN() &&
+        !longitude.isNaN() &&
+        distanceMeters(
+          latitude,
+          longitude,
+          destinationPoint.latitude(),
+          destinationPoint.longitude()
+        ) <= FINAL_ARRIVAL_METERS
+    val odometerDone =
+      progressSnappedAtStart &&
+        arrivalTraveledMeters >= total * MIN_ROUTE_COVERED &&
+        nearDestination
+    if (!progressDone && !odometerDone) {
+      return
+    }
+    finalArrivalEmitted = true
+    val event = Arguments.createMap()
+    event.putInt("index", finalLegIndex)
+    event.putDouble("latitude", destinationPoint.latitude())
+    event.putDouble("longitude", destinationPoint.longitude())
+    context.getJSModule(RCTEventEmitter::class.java).receiveEvent(id, "onArrive", event)
   }
 
   override fun requestLayout() {
@@ -1641,6 +1819,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   private fun setRouteAndStartNavigation(routes: List<NavigationRoute>) {
     // set routes, where the first route in the list is the primary route that
     // will be used for active guidance
+    resetArrivalProgress(routes.first())
     mapboxNavigation?.setNavigationRoutes(routes)
 
     // show UI elements

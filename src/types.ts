@@ -10,7 +10,8 @@ export type Coordinate = {
 export type Waypoint = Coordinate & {
   name?: string;
   /**
-   * Indicates whether the `onArrive` event is triggered when reaching the waypoint effectively.
+   * When true, reaching this stop starts the next leg. `onArrive` still waits
+   * until the whole route is finished.
    * @Default true
    */
   separatesLegs?: boolean;

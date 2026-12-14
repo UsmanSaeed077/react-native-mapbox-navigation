@@ -126,6 +126,22 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   private var lastJsLocation: CLLocation?
   private var lastJsLocationAt: TimeInterval = 0
   private var lastJsProgressAt: TimeInterval = 0
+  private var activeRouteMeters: CLLocationDistance = 0
+  private var arrivalTraveledMeters: CLLocationDistance = 0
+  private var arrivalLastLocation: CLLocation?
+  private var arrivalAnchorLocation: CLLocation?
+  private var arrivalLastBearing: CLLocationDirection?
+  private var gradualFraction = 0.0
+  private var routeDistanceTraveled: CLLocationDistance = 0
+  private var latestDistanceRemaining = Double.nan
+  private var lastFractionSample = -1.0
+  private var progressSnappedAtStart = false
+  private var finalArrivalEmitted = false
+  private let finalArrivalRadius: CLLocationDistance = 50
+  /// Share of the route the puck must drive before a nearby destination can finish the trip.
+  private let minimumRouteCovered = 0.85
+  /// A single progress jump this large, before the route is underway, is a round-trip snap.
+  private let arrivalProgressJump = 0.5
   private let participantAvatarSide: CGFloat = 60
   private var previewMapView: MapView?
   private var previewCenter: CLLocationCoordinate2D?
@@ -295,6 +311,7 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
     }
 
     indexedRouteResponse = response
+    resetArrivalProgress(distance: response.currentRoute?.distance ?? 0)
     let navigationOptions = NavigationOptions(simulationMode: shouldSimulateRoute ? .always : .never)
     let vc = NavigationViewController(for: response, navigationOptions: navigationOptions)
 
@@ -702,6 +719,9 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
     }
     syncSavedWaypointMarkers()
     followCameraForDriveStart()
+    noteRouteProgress(progress)
+    recordArrivalMovement(location)
+    maybeEmitRouteCompletion(at: location)
     let now = Date().timeIntervalSince1970
     let movedEnough = lastJsLocation.map { location.distance(from: $0) >= 25 } ?? true
     if movedEnough && now - lastJsLocationAt >= 10 {
@@ -766,12 +786,123 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
       switchToSavedDrive()
       return false
     }
+    // Stops along the route do not finish the drive. A round trip also arrives
+    // at the destination coordinate as soon as guidance starts.
+    let isFinalLeg = navigationViewController.navigationService.routeProgress.isFinalLeg
+    maybeEmitRouteCompletion(
+      at: CLLocation(latitude: waypoint.coordinate.latitude, longitude: waypoint.coordinate.longitude),
+      sdkReportsFinalArrival: isFinalLeg
+    )
+    return true
+  }
+
+  private func resetArrivalProgress(distance: CLLocationDistance) {
+    activeRouteMeters = distance
+    arrivalTraveledMeters = 0
+    arrivalLastLocation = nil
+    arrivalAnchorLocation = nil
+    arrivalLastBearing = nil
+    gradualFraction = 0
+    routeDistanceTraveled = 0
+    latestDistanceRemaining = .nan
+    lastFractionSample = -1
+    progressSnappedAtStart = false
+    finalArrivalEmitted = false
+  }
+
+  private func noteRouteProgress(_ progress: RouteProgress) {
+    guard !guidingOnConnector, !finalArrivalEmitted, activeRouteMeters > 0 else { return }
+    let traveled = progress.distanceTraveled
+    let remaining = progress.distanceRemaining
+    let reportedTotal = traveled + remaining
+    let tolerance = max(30.0, activeRouteMeters * 0.25)
+    guard abs(reportedTotal - activeRouteMeters) <= tolerance else { return }
+    let fraction = min(max(progress.fractionTraveled, 0), 1)
+    if lastFractionSample < 0 {
+      lastFractionSample = fraction
+      progressSnappedAtStart = fraction >= arrivalProgressJump
+      if !progressSnappedAtStart {
+        latestDistanceRemaining = remaining
+        routeDistanceTraveled = traveled
+      }
+      return
+    }
+    let delta = fraction - lastFractionSample
+    lastFractionSample = fraction
+    guard !progressSnappedAtStart else { return }
+    if delta >= arrivalProgressJump && gradualFraction < 0.5 {
+      progressSnappedAtStart = true
+      return
+    }
+    if delta > 0 && delta < arrivalProgressJump {
+      gradualFraction += delta
+    }
+    if traveled > routeDistanceTraveled {
+      routeDistanceTraveled = traveled
+    }
+    latestDistanceRemaining = remaining
+  }
+
+  private func recordArrivalMovement(_ location: CLLocation) {
+    arrivalLastLocation = location
+    guard !guidingOnConnector else { return }
+    guard let anchor = arrivalAnchorLocation else {
+      arrivalAnchorLocation = location
+      return
+    }
+    let step = location.distance(from: anchor)
+    guard step >= 2 else { return }
+    let bearing = arrivalBearing(from: anchor, to: location)
+    if let lastBearing = arrivalLastBearing {
+      var turn = abs(bearing - lastBearing)
+      if turn > 180 { turn = 360 - turn }
+      // A short reversal is GPS jitter, not progress along the route.
+      if turn > 100 && step < 30 {
+        arrivalLastBearing = bearing
+        arrivalAnchorLocation = location
+        return
+      }
+    }
+    if step <= 1500 {
+      arrivalTraveledMeters += step
+    }
+    arrivalLastBearing = bearing
+    arrivalAnchorLocation = location
+  }
+
+  private func arrivalBearing(from: CLLocation, to: CLLocation) -> CLLocationDirection {
+    let lat1 = from.coordinate.latitude * .pi / 180
+    let lat2 = to.coordinate.latitude * .pi / 180
+    let lngDelta = (to.coordinate.longitude - from.coordinate.longitude) * .pi / 180
+    let y = sin(lngDelta) * cos(lat2)
+    let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(lngDelta)
+    let degrees = atan2(y, x) * 180 / .pi
+    return degrees < 0 ? degrees + 360 : degrees
+  }
+
+  private func maybeEmitRouteCompletion(at location: CLLocation, sdkReportsFinalArrival: Bool = false) {
+    guard !finalArrivalEmitted, !guidingOnConnector, activeRouteMeters > 0, destination.count == 2 else { return }
+    let destinationLocation = CLLocation(
+      latitude: destination[1] as! CLLocationDegrees,
+      longitude: destination[0] as! CLLocationDegrees
+    )
+    let coveredByProgress = !progressSnappedAtStart && (
+      gradualFraction >= minimumRouteCovered ||
+      routeDistanceTraveled >= activeRouteMeters * minimumRouteCovered
+    )
+    let remainingDone = !latestDistanceRemaining.isNaN && latestDistanceRemaining <= finalArrivalRadius
+    let progressDone = coveredByProgress && (remainingDone || sdkReportsFinalArrival)
+    let nearDestination = location.distance(from: destinationLocation) <= finalArrivalRadius
+    let odometerDone = progressSnappedAtStart &&
+      arrivalTraveledMeters >= activeRouteMeters * minimumRouteCovered &&
+      nearDestination
+    guard progressDone || odometerDone else { return }
+    finalArrivalEmitted = true
     onArrive?([
-      "name": waypoint.name ?? waypoint.description,
-      "longitude": waypoint.coordinate.latitude,
-      "latitude": waypoint.coordinate.longitude,
+      "name": destinationTitle as String,
+      "longitude": destinationLocation.coordinate.latitude,
+      "latitude": destinationLocation.coordinate.longitude,
     ])
-    return true;
   }
 
   private func startCustomDrive(saved: IndexedRouteResponse, options: NavigationRouteOptions) {
@@ -902,6 +1033,7 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
           let router = navViewController?.navigationService.router else { return }
     switchingToSavedDrive = true
     guidingOnConnector = false
+    resetArrivalProgress(distance: saved.currentRoute?.distance ?? 0)
     restoreDriveRouteColor()
     router.updateRoute(with: saved, routeOptions: options) { [weak self] _ in
       DispatchQueue.main.async {

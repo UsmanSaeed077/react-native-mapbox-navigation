@@ -89,7 +89,7 @@ export default function App() {
       destination={destination}
       waypoints={waypoints}
       style={styles.map}
-      shouldSimulateRoute={false}
+      shouldSimulateRoute={true}
       showCancelButton={false}
       language="en"
       distanceUnit="imperial"
