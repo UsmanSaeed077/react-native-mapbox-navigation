@@ -22,4 +22,11 @@ class MapboxNavigationViewManager: RCTViewManager {
         }
         currentView.setWaypoints(waypoints: waypoints)
     }
+
+    @objc(stopNavigation:)
+    func stopNavigation(_ reactTag: NSNumber) {
+        bridge.uiManager.addUIBlock { _, viewRegistry in
+            (viewRegistry?[reactTag] as? MapboxNavigationView)?.stopNavigation()
+        }
+    }
 }

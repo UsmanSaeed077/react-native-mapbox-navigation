@@ -136,6 +136,36 @@ class MapboxNavigationViewManager(private var reactContext: ReactApplicationCont
     view?.setShouldSimulateRoute(value)
   }
 
+  @ReactProp(name = "showContinuousAlternatives", defaultBoolean = true)
+  fun setShowContinuousAlternatives(view: MapboxNavigationView?, value: Boolean) {
+    view?.setShowContinuousAlternatives(value)
+  }
+
+  @ReactProp(name = "showBottomBanner", defaultBoolean = true)
+  fun setShowBottomBanner(view: MapboxNavigationView?, value: Boolean) {
+    view?.setShowBottomBanner(value)
+  }
+
+  @ReactProp(name = "showMapboxLogo", defaultBoolean = true)
+  fun setShowMapboxLogo(view: MapboxNavigationView?, value: Boolean) {
+    view?.setShowMapboxLogo(value)
+  }
+
+  @ReactProp(name = "showAttributionButton", defaultBoolean = true)
+  fun setShowAttributionButton(view: MapboxNavigationView?, value: Boolean) {
+    view?.setShowAttributionButton(value)
+  }
+
+  override fun receiveCommand(
+    view: MapboxNavigationView,
+    commandId: String,
+    args: ReadableArray?
+  ) {
+    if (commandId == "stopNavigation") {
+      view.stopNavigation()
+    }
+  }
+
   companion object {
     const val NAME = "MapboxNavigationView"
   }

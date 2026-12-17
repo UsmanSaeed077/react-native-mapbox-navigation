@@ -85,9 +85,49 @@ export interface MapboxNavigationProps {
 
   /**
    * [iOS only]
+   * Shows the native end-of-route rating sheet. `onArrive` still fires when this is off.
    * @Default false
    */
   showsEndOfRouteFeedback?: boolean;
+
+  /**
+   * Draws alternative routes beside the active route.
+   * A saved `customizedRoute` is never replaced by an alternative request.
+   * @Default true
+   */
+  showContinuousAlternatives?: boolean;
+
+  /**
+   * [iOS only]
+   * Shows the report button on the navigation map. This does not show the end-of-route sheet.
+   * @Default false
+   */
+  showReportButton?: boolean;
+
+  /**
+   * [iOS only]
+   * Enables the native report-feedback sheet. This does not change `onArrive`.
+   * @Default false
+   */
+  showsReportFeedback?: boolean;
+
+  /**
+   * Shows the native bottom banner. On Android this is the progress card, which also contains the native Stop button.
+   * @Default true
+   */
+  showBottomBanner?: boolean;
+
+  /**
+   * Shows the Mapbox logo.
+   * @Default true
+   */
+  showMapboxLogo?: boolean;
+
+  /**
+   * Shows the map attribution button. Bottom-right on iOS, bottom-left on Android.
+   * @Default true
+   */
+  showAttributionButton?: boolean;
 
   /**
    * Hide status of bar on navigation [iOS only]
@@ -133,3 +173,11 @@ export interface MapboxNavigationProps {
   onCancelNavigation?: (event: MapboxEvent) => void;
   onArrive?: (point: WaypointEvent) => void;
 }
+
+/**
+ * Imperative handle for the mounted navigation view.
+ * `stopNavigation` ends the native session. A later mount starts a new one.
+ */
+export type MapboxNavigationRef = {
+  stopNavigation: () => void;
+};

@@ -22,6 +22,12 @@ interface NativeProps extends ViewProps {
   showCancelButton?: boolean;
   shouldSimulateRoute?: boolean;
   showsEndOfRouteFeedback?: boolean;
+  showContinuousAlternatives?: boolean;
+  showReportButton?: boolean;
+  showsReportFeedback?: boolean;
+  showBottomBanner?: boolean;
+  showMapboxLogo?: boolean;
+  showAttributionButton?: boolean;
   hideStatusView?: boolean;
   travelMode?: string;
   customizedRoute?: boolean;

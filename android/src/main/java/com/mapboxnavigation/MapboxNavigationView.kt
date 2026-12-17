@@ -43,6 +43,8 @@ import com.mapbox.api.directions.v5.models.DirectionsResponse
 import com.mapbox.api.directions.v5.models.RouteOptions
 import com.mapbox.bindgen.Expected
 import com.google.gson.JsonObject
+import com.mapbox.geojson.Feature
+import com.mapbox.geojson.FeatureCollection
 import com.mapbox.geojson.LineString
 import com.mapbox.geojson.Point
 import com.mapbox.maps.CameraOptions
@@ -79,8 +81,10 @@ import com.mapbox.maps.plugin.delegates.listeners.OnCameraChangeListener
 import com.mapbox.maps.plugin.delegates.listeners.OnMapLoadErrorListener
 import com.mapbox.maps.plugin.gestures.OnMapClickListener
 import com.mapbox.maps.plugin.gestures.gestures
+import com.mapbox.maps.plugin.attribution.attribution
 import com.mapbox.maps.plugin.locationcomponent.LocationComponentConstants
 import com.mapbox.maps.plugin.locationcomponent.location
+import com.mapbox.maps.plugin.logo.logo
 import com.mapbox.navigation.base.ExperimentalPreviewMapboxNavigationAPI
 import com.mapbox.navigation.base.TimeFormat
 import com.mapbox.navigation.base.extensions.applyDefaultNavigationOptions
@@ -99,6 +103,8 @@ import com.mapbox.navigation.core.MapboxNavigationProvider
 import com.mapbox.navigation.core.replay.route.ReplayRouteMapper
 import com.mapbox.navigation.core.arrival.ArrivalObserver
 import com.mapbox.navigation.core.directions.session.RoutesObserver
+import com.mapbox.navigation.core.routealternatives.NavigationRouteAlternativesObserver
+import com.mapbox.navigation.core.routealternatives.RouteAlternativesError
 import com.mapbox.navigation.core.formatter.MapboxDistanceFormatter
 import com.mapbox.navigation.core.trip.session.LocationMatcherResult
 import com.mapbox.navigation.core.trip.session.LocationObserver
@@ -158,6 +164,11 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     private const val CONNECTOR_SOURCE_ID = "user-to-origin-source"
     private const val CONNECTOR_LAYER_ID = "user-to-origin-layer"
     private const val CONNECTOR_CASING_LAYER_ID = "user-to-origin-casing-layer"
+    private const val ALTERNATIVE_SOURCE_ID = "alternative-route-source"
+    private const val ALTERNATIVE_LAYER_ID = "alternative-route-layer"
+    private const val ALTERNATIVE_CASING_LAYER_ID = "alternative-route-casing-layer"
+    private const val ALTERNATIVE_COLOR = "#90CAF9"
+    private const val ALTERNATIVE_CASING_COLOR = "#64B5F6"
     private const val CONNECTOR_COLOR = "#F57C00"
     private const val DRIVE_LINE_COLOR = "#1E88E5"
     private const val ROUTE_CASING_COLOR = "#2F7AC6"
@@ -184,7 +195,16 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   private var locale = Locale.getDefault()
   private var travelMode: String = DirectionsCriteria.PROFILE_DRIVING
   private var customizedRoute: Boolean = false
+  private var showContinuousAlternatives: Boolean = true
+  private var showBottomBanner: Boolean = true
+  private var showMapboxLogo: Boolean = true
+  private var showAttributionButton: Boolean = true
   private var showUserName: Boolean = false
+  private var navigationStopped: Boolean = false
+  private var observersRegistered: Boolean = false
+  private var alternativesObserverRegistered: Boolean = false
+  private var drawnAlternativeIds: List<String> = emptyList()
+  private var connectorDirections: MapboxDirections? = null
   private var shouldSimulateRoute: Boolean = false
   private var directionsResponse: String? = null
   private var navigationStartRequested = false
@@ -486,7 +506,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
           firstLocationUpdateReceived = true
           // A customized route stays framed on its own camera until guidance is
           // actually following the driver. Standard guidance follows immediately.
-          if (shouldSimulateRoute || !customizedRoute || followCustomDrive || guidingOnConnector) {
+          if (shouldFollowNavigationCamera()) {
             userPausedFollow = false
             cancelAutoResume()
             navigationCamera.requestNavigationCameraToFollowing(
@@ -608,14 +628,17 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
       // The Navigation route-line view moves layers through native code and that
       // call kills the process. Draw the route geometry directly instead.
       drawPrimaryRouteLine()
-      frameRouteCamera()
+      drawAlternativeRouteLines(routeUpdateResult.navigationRoutes)
 
-      // update the camera position to account for the new route
+      // Update the viewport before framing so overview uses the full route.
       viewportDataSource.onRouteChanged(routeUpdateResult.navigationRoutes.first())
       viewportDataSource.evaluate()
+      frameRouteCamera()
     } else {
       primaryNavigationRoute = null
+      drawnAlternativeIds = emptyList()
       clearPrimaryRouteLine()
+      clearAlternativeRouteLines()
       val style = binding.mapView.getMapboxMap().getStyle()
       if (style != null) {
         routeArrowView.render(style, routeArrowApi.clearArrows())
@@ -626,6 +649,30 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
       viewportDataSource.evaluate()
     }
   }
+
+  private val alternativesObserver =
+    object : NavigationRouteAlternativesObserver {
+      override fun onRouteAlternatives(
+        routeProgress: RouteProgress,
+        alternatives: List<NavigationRoute>,
+        routerOrigin: RouterOrigin
+      ) {
+        if (navigationStopped || customizedRoute || !showContinuousAlternatives) {
+          return
+        }
+        val primary = primaryNavigationRoute ?: return
+        val ids = alternatives.map { it.id }
+        if (ids == drawnAlternativeIds) {
+          return
+        }
+        drawnAlternativeIds = ids
+        mapboxNavigation?.setNavigationRoutes(listOf(primary) + alternatives)
+      }
+
+      override fun onRouteAlternativesError(error: RouteAlternativesError) {
+        Log.w("MapboxNavigation", "Alternative routes: $error")
+      }
+    }
 
   init {
     onCreate()
@@ -657,11 +704,15 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
       }
     ParticipantsManager.shared?.delegate = this
     setBackgroundColor(Color.parseColor("#EDE8DB"))
+    applyMapOrnaments()
     ensureMapStyle()
   }
 
   @SuppressLint("MissingPermission")
   private fun initNavigation() {
+    if (navigationStopped) {
+      return
+    }
     if (origin == null || destination == null) {
       navigationStartRequested = false
       reportStartupProblem("Origin and destination are required.")
@@ -793,8 +844,28 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     }
   }
 
+  /**
+   * Ends guidance and location tracking for this view. A later mount creates a
+   * new view and starts a new session on the shared MapboxNavigation instance.
+   * Calling this again, including from unmount, does nothing.
+   */
   @OptIn(ExperimentalPreviewMapboxNavigationAPI::class)
-  private fun onDestroy() {
+  fun stopNavigation() {
+    if (navigationStopped) {
+      return
+    }
+    navigationStopped = true
+    connectorDirections?.cancelCall()
+    connectorDirections = null
+    connectorRequestPending = false
+    awaitingConnectorDecision = false
+    removeCallbacks(styleWatchdog)
+    removeCallbacks(styleRetry)
+    removeCallbacks(gpsWatchdog)
+    removeCallbacks(routeWatchdog)
+    removeCallbacks(markerLayoutRefresh)
+    cancelAutoResume()
+    unregisterNavigationObservers()
     if (::maneuverApi.isInitialized) {
       maneuverApi.cancel()
     }
@@ -809,11 +880,34 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
       binding.mapView.getMapboxMap().removeOnCameraChangeListener(cameraLayoutListener)
       observingCameraLayout = false
     }
-    removeCallbacks(markerLayoutRefresh)
-    cancelAutoResume()
-    mapboxNavigation?.mapboxReplayer?.stop()
-    mapboxNavigation?.mapboxReplayer?.finish()
-    mapboxNavigation?.stopTripSession()
+    val navigation = mapboxNavigation
+    navigation?.mapboxReplayer?.stop()
+    navigation?.mapboxReplayer?.finish()
+    navigation?.setNavigationRoutes(emptyList())
+    navigation?.stopTripSession()
+    tripSessionStarted = false
+    binding.mapView.location.enabled = false
+    binding.soundButton.visibility = INVISIBLE
+    binding.maneuverView.visibility = INVISIBLE
+    binding.routeOverview.visibility = INVISIBLE
+    binding.tripProgressCard.visibility = INVISIBLE
+    binding.recenter.visibility = INVISIBLE
+  }
+
+  private fun unregisterNavigationObservers() {
+    val navigation = mapboxNavigation ?: return
+    if (observersRegistered) {
+      navigation.unregisterRoutesObserver(routesObserver)
+      navigation.unregisterArrivalObserver(arrivalObserver)
+      navigation.unregisterLocationObserver(locationObserver)
+      navigation.unregisterRouteProgressObserver(routeProgressObserver)
+      navigation.unregisterVoiceInstructionsObserver(voiceInstructionsObserver)
+      observersRegistered = false
+    }
+    if (alternativesObserverRegistered) {
+      navigation.unregisterRouteAlternativesObserver(alternativesObserver)
+      alternativesObserverRegistered = false
+    }
   }
 
   private fun startNavigation() {
@@ -1083,6 +1177,9 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
 
         override fun onRoutesReady(routes: List<NavigationRoute>, routerOrigin: RouterOrigin) {
           removeCallbacks(routeWatchdog)
+          if (navigationStopped) {
+            return
+          }
           setRouteAndStartNavigation(routes)
         }
       }
@@ -1102,6 +1199,9 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
         } ?: geometryPrecision(encoded, reference)
         if (encoded.isNotBlank()) {
           post {
+            if (navigationStopped) {
+              return@post
+            }
             savedDriveGeometry = encoded
             savedDrivePrecision = precision
             drawPrimaryRouteLine()
@@ -1122,6 +1222,9 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
           throw IllegalStateException("directionsResponse does not contain a route")
         }
         post {
+          if (navigationStopped) {
+            return@post
+          }
           savedDriveRoute = routes.first()
           drawPrimaryRouteLine()
           if (!shouldSimulateRoute && !tripSessionStarted) {
@@ -1456,6 +1559,77 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     clearRouteMarkers()
   }
 
+  private fun drawAlternativeRouteLines(routes: List<NavigationRoute>) {
+    val style = binding.mapView.getMapboxMap().getStyle() ?: return
+    val features =
+      if (showContinuousAlternatives && !customizedRoute) {
+        routes.drop(1).mapNotNull { route ->
+          val encoded = route.directionsRoute.geometry()
+          if (encoded.isNullOrBlank()) {
+            null
+          } else {
+            decodeRouteLine(encoded)?.let { Feature.fromGeometry(it) }
+          }
+        }
+      } else {
+        emptyList()
+      }
+    if (features.isEmpty()) {
+      clearAlternativeRouteLines(style)
+      return
+    }
+    val collection = FeatureCollection.fromFeatures(features)
+    val existingSource = style.getSourceAs<GeoJsonSource>(ALTERNATIVE_SOURCE_ID)
+    if (existingSource == null) {
+      style.addSource(geoJsonSource(ALTERNATIVE_SOURCE_ID) { featureCollection(collection) })
+    } else {
+      existingSource.featureCollection(collection)
+    }
+    if (style.styleLayerExists(ALTERNATIVE_LAYER_ID)) {
+      return
+    }
+    val casing =
+      lineLayer(ALTERNATIVE_CASING_LAYER_ID, ALTERNATIVE_SOURCE_ID) {
+        lineColor(ALTERNATIVE_CASING_COLOR)
+        lineWidth(routeLineWidth(1.2))
+        lineCap(LineCap.ROUND)
+        lineJoin(LineJoin.ROUND)
+      }
+    val line =
+      lineLayer(ALTERNATIVE_LAYER_ID, ALTERNATIVE_SOURCE_ID) {
+        lineColor(ALTERNATIVE_COLOR)
+        lineWidth(routeLineWidth(0.8))
+        lineCap(LineCap.ROUND)
+        lineJoin(LineJoin.ROUND)
+      }
+    val anchor =
+      when {
+        style.styleLayerExists(ROUTE_CASING_LAYER_ID) -> ROUTE_CASING_LAYER_ID
+        style.styleLayerExists(ROUTE_LAYER_ID) -> ROUTE_LAYER_ID
+        else -> null
+      }
+    if (anchor == null) {
+      style.addLayer(casing)
+      style.addLayer(line)
+    } else {
+      style.addLayerBelow(casing, anchor)
+      style.addLayerBelow(line, anchor)
+    }
+  }
+
+  private fun clearAlternativeRouteLines(style: com.mapbox.maps.Style? = null) {
+    val mapStyle = style ?: binding.mapView.getMapboxMap().getStyle() ?: return
+    if (mapStyle.styleLayerExists(ALTERNATIVE_LAYER_ID)) {
+      mapStyle.removeStyleLayer(ALTERNATIVE_LAYER_ID)
+    }
+    if (mapStyle.styleLayerExists(ALTERNATIVE_CASING_LAYER_ID)) {
+      mapStyle.removeStyleLayer(ALTERNATIVE_CASING_LAYER_ID)
+    }
+    if (mapStyle.styleSourceExists(ALTERNATIVE_SOURCE_ID)) {
+      mapStyle.removeStyleSource(ALTERNATIVE_SOURCE_ID)
+    }
+  }
+
   private fun clearConnectorLine() {
     val style = binding.mapView.getMapboxMap().getStyle() ?: return
     if (style.styleLayerExists(CONNECTOR_LAYER_ID)) {
@@ -1678,7 +1852,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   private val routeWatchdog = Runnable {
-    if (primaryNavigationRoute != null || savedDriveActive) {
+    if (navigationStopped || primaryNavigationRoute != null || savedDriveActive) {
       return@Runnable
     }
     if (connectorRequestPending) {
@@ -1776,28 +1950,26 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     )
   }
 
+  private fun shouldFollowNavigationCamera(): Boolean {
+    return !customizedRoute || guidingOnConnector || followCustomDrive
+  }
+
   private fun frameRouteCamera() {
-    if (shouldSimulateRoute || guidingOnConnector || followCustomDrive) {
-      userPausedFollow = false
-      cancelAutoResume()
-      navigationCamera.requestNavigationCameraToFollowing(
-        stateTransitionOptions =
-          NavigationCameraTransitionOptions.Builder()
-            .maxDuration(0)
-            .build()
-      )
+    if (navigationStopped || userPausedFollow) {
       return
     }
-    if (!customizedRoute) {
-      return
-    }
-    val point = origin ?: return
-    userPausedFollow = false
     cancelAutoResume()
-    navigationCamera.requestNavigationCameraToIdle()
-    binding.mapView.getMapboxMap().setCamera(
-      CameraOptions.Builder().center(point).zoom(13.0).build()
-    )
+    val transition =
+      NavigationCameraTransitionOptions.Builder()
+        .maxDuration(0)
+        .build()
+    if (shouldFollowNavigationCamera()) {
+      navigationCamera.requestNavigationCameraToFollowing(stateTransitionOptions = transition)
+      return
+    }
+    // Saved routes stay in overview so the whole line is on screen, instead of
+    // a close follow zoom that leaves the route under the puck.
+    navigationCamera.requestNavigationCameraToOverview(stateTransitionOptions = transition)
   }
 
   @OptIn(ExperimentalPreviewMapboxNavigationAPI::class)
@@ -1816,16 +1988,31 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   @SuppressLint("MissingPermission")
+  private fun routesForNavigation(routes: List<NavigationRoute>): List<NavigationRoute> {
+    if (routes.isEmpty() || !showContinuousAlternatives || customizedRoute) {
+      return routes.take(1)
+    }
+    return routes
+  }
+
   private fun setRouteAndStartNavigation(routes: List<NavigationRoute>) {
+    if (navigationStopped || routes.isEmpty()) {
+      return
+    }
+    val activeRoutes = routesForNavigation(routes)
     // set routes, where the first route in the list is the primary route that
     // will be used for active guidance
-    resetArrivalProgress(routes.first())
-    mapboxNavigation?.setNavigationRoutes(routes)
+    drawnAlternativeIds = activeRoutes.drop(1).map { it.id }
+    resetArrivalProgress(activeRoutes.first())
+    mapboxNavigation?.setNavigationRoutes(activeRoutes)
+    if (!customizedRoute && showContinuousAlternatives) {
+      mapboxNavigation?.requestAlternativeRoutes()
+    }
 
     // show UI elements
     binding.soundButton.visibility = VISIBLE
     binding.routeOverview.visibility = VISIBLE
-    binding.tripProgressCard.visibility = VISIBLE
+    binding.tripProgressCard.visibility = if (showBottomBanner) VISIBLE else INVISIBLE
 
     // move the camera to overview when new route is available
     //    navigationCamera.requestNavigationCameraToOverview()
@@ -1886,7 +2073,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   private fun decideConnectorFrom(user: Point) {
-    if (connectorDecisionStarted || savedDriveActive || shouldSimulateRoute) {
+    if (navigationStopped || connectorDecisionStarted || savedDriveActive || shouldSimulateRoute) {
       return
     }
     connectorDecisionStarted = true
@@ -1905,7 +2092,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
    * to the bare style while that request is in flight.
    */
   private fun showProvisionalSavedDrive() {
-    if (provisionalSavedDrive || savedDriveActive || guidingOnConnector) {
+    if (navigationStopped || provisionalSavedDrive || savedDriveActive || guidingOnConnector) {
       return
     }
     val saved = savedDriveRoute ?: return
@@ -1955,11 +2142,13 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
       startSavedDrive(followUser = false)
       return
     }
-    MapboxDirections.builder()
-      .accessToken(accessToken)
-      .routeOptions(connectorOptions)
-      .build()
-      .enqueueCall(
+    val directions =
+      MapboxDirections.builder()
+        .accessToken(accessToken)
+        .routeOptions(connectorOptions)
+        .build()
+    connectorDirections = directions
+    directions.enqueueCall(
         object : retrofit2.Callback<DirectionsResponse> {
           override fun onResponse(
             call: retrofit2.Call<DirectionsResponse>,
@@ -1978,10 +2167,11 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
                 null
               }
             post {
-              if (!connectorRequestPending || savedDriveActive) {
+              if (navigationStopped || !connectorRequestPending || savedDriveActive) {
                 return@post
               }
               connectorRequestPending = false
+              connectorDirections = null
               removeCallbacks(routeWatchdog)
               if (routes.isNullOrEmpty()) {
                 showToast("Couldn't get the connector route. Starting the saved route.")
@@ -1999,10 +2189,11 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
           override fun onFailure(call: retrofit2.Call<DirectionsResponse>, error: Throwable) {
             Log.e("MapboxNavigation", "Connector route failed: ${error.message}", error)
             post {
-              if (!connectorRequestPending || savedDriveActive) {
+              if (navigationStopped || !connectorRequestPending || savedDriveActive) {
                 return@post
               }
               connectorRequestPending = false
+              connectorDirections = null
               removeCallbacks(routeWatchdog)
               showToast("Couldn't get the connector route. Starting the saved route.")
               startSavedDrive(followUser = false)
@@ -2013,7 +2204,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   private fun startSavedDrive(followUser: Boolean) {
-    if (savedDriveActive) {
+    if (navigationStopped || savedDriveActive) {
       return
     }
     val saved = savedDriveRoute ?: return
@@ -2027,12 +2218,22 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   private fun startRoute() {
-    // register event listeners
-    mapboxNavigation?.registerRoutesObserver(routesObserver)
-    mapboxNavigation?.registerArrivalObserver(arrivalObserver)
-    mapboxNavigation?.registerRouteProgressObserver(routeProgressObserver)
-    mapboxNavigation?.registerLocationObserver(locationObserver)
-    mapboxNavigation?.registerVoiceInstructionsObserver(voiceInstructionsObserver)
+    if (navigationStopped) {
+      return
+    }
+    val navigation = mapboxNavigation ?: return
+    if (!observersRegistered) {
+      navigation.registerRoutesObserver(routesObserver)
+      navigation.registerArrivalObserver(arrivalObserver)
+      navigation.registerRouteProgressObserver(routeProgressObserver)
+      navigation.registerLocationObserver(locationObserver)
+      navigation.registerVoiceInstructionsObserver(voiceInstructionsObserver)
+      observersRegistered = true
+    }
+    if (!alternativesObserverRegistered) {
+      navigation.registerRouteAlternativesObserver(alternativesObserver)
+      alternativesObserverRegistered = true
+    }
 
     // Create a list of coordinates that includes origin, destination
     val coordinatesList = mutableListOf<Point>()
@@ -2056,8 +2257,11 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     if (navigationStartRequested) {
       return
     }
+    if (navigationStopped) {
+      return
+    }
     post {
-      if (navigationStartRequested || origin == null || destination == null) {
+      if (navigationStopped || navigationStartRequested || origin == null || destination == null) {
         return@post
       }
       if (customizedRoute && directionsResponse.isNullOrBlank()) {
@@ -2077,25 +2281,8 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   override fun onDetachedFromWindow() {
+    stopNavigation()
     super.onDetachedFromWindow()
-    mapboxNavigation?.unregisterRoutesObserver(routesObserver)
-    mapboxNavigation?.unregisterArrivalObserver(arrivalObserver)
-    mapboxNavigation?.unregisterLocationObserver(locationObserver)
-    mapboxNavigation?.unregisterRouteProgressObserver(routeProgressObserver)
-    mapboxNavigation?.unregisterVoiceInstructionsObserver(voiceInstructionsObserver)
-    removeCallbacks(styleWatchdog)
-    removeCallbacks(styleRetry)
-    removeCallbacks(gpsWatchdog)
-    removeCallbacks(routeWatchdog)
-
-    // Clear routs and end
-    mapboxNavigation?.setNavigationRoutes(listOf())
-
-    // hide UI elements
-    binding.soundButton.visibility = INVISIBLE
-    binding.maneuverView.visibility = INVISIBLE
-    binding.routeOverview.visibility = INVISIBLE
-    binding.tripProgressCard.visibility = INVISIBLE
   }
 
   private fun sendErrorToReact(error: String?) {
@@ -2105,7 +2292,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   fun onDropViewInstance() {
-    this.onDestroy()
+    stopNavigation()
   }
 
   fun setStartOrigin(origin: Point?) {
@@ -2141,6 +2328,50 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     scheduleNavigation()
   }
 
+  fun setShowContinuousAlternatives(value: Boolean) {
+    if (showContinuousAlternatives == value) {
+      return
+    }
+    showContinuousAlternatives = value
+    if (navigationStopped || customizedRoute) {
+      clearAlternativeRouteLines()
+      return
+    }
+    val primary = primaryNavigationRoute ?: return
+    if (!value) {
+      drawnAlternativeIds = emptyList()
+      mapboxNavigation?.setNavigationRoutes(listOf(primary))
+      clearAlternativeRouteLines()
+    } else {
+      mapboxNavigation?.requestAlternativeRoutes()
+    }
+  }
+
+  fun setShowBottomBanner(value: Boolean) {
+    showBottomBanner = value
+    if (navigationStopped) {
+      return
+    }
+    if (primaryNavigationRoute != null || tripSessionStarted) {
+      binding.tripProgressCard.visibility = if (value) VISIBLE else INVISIBLE
+    }
+  }
+
+  fun setShowMapboxLogo(value: Boolean) {
+    showMapboxLogo = value
+    applyMapOrnaments()
+  }
+
+  fun setShowAttributionButton(value: Boolean) {
+    showAttributionButton = value
+    applyMapOrnaments()
+  }
+
+  private fun applyMapOrnaments() {
+    binding.mapView.logo.enabled = showMapboxLogo
+    binding.mapView.attribution.enabled = showAttributionButton
+  }
+
   fun setShowUserName(value: Boolean) {
     if (showUserName == value) {
       return
@@ -2153,7 +2384,11 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
   }
 
   fun setShouldSimulateRoute(value: Boolean) {
+    val changed = this.shouldSimulateRoute != value
     this.shouldSimulateRoute = value
+    if (changed && value && primaryNavigationRoute != null) {
+      frameRouteCamera()
+    }
   }
 
   fun setDirectionsResponse(value: String?) {

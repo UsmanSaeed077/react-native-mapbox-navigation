@@ -3,7 +3,7 @@ import CoreLocation
 import MapboxCoreNavigation
 import MapboxNavigation
 import MapboxDirections
-import MapboxMaps
+@_spi(Restricted) import MapboxMaps
 import UIKit
 
 extension UIView {
@@ -58,7 +58,29 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   }
 
   @objc var shouldSimulateRoute: Bool = false
-  @objc var showsEndOfRouteFeedback: Bool = false
+  @objc var showsEndOfRouteFeedback: Bool = false {
+    didSet { applyNavigationChrome() }
+  }
+  @objc var showContinuousAlternatives: Bool = true {
+    didSet { applyNavigationChrome() }
+  }
+  @objc var showReportButton: Bool = false {
+    didSet { applyNavigationChrome() }
+  }
+  @objc var showsReportFeedback: Bool = false {
+    didSet { applyNavigationChrome() }
+  }
+  @objc var showBottomBanner: Bool = true {
+    didSet { applyNavigationChrome() }
+  }
+  @objc var showMapboxLogo: Bool = true {
+    didSet { applyNavigationChrome() }
+  }
+  @objc var showAttributionButton: Bool = true {
+    didSet { applyNavigationChrome() }
+  }
+  private weak var reportButton: UIButton?
+  private var navigationStopped = false
   @objc var showCancelButton: Bool = false
   @objc var hideStatusView: Bool = false {
     didSet { updateStatusViewVisibility() }
@@ -175,11 +197,13 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   public override func layoutSubviews() {
     super.layoutSubviews()
 
-    if previewMapView == nil, window != nil {
+    if previewMapView == nil, window != nil, navViewController == nil {
       showPreviewMap(centeredOn: previewCenter)
     }
 
-    if (navViewController == nil && !embedding && !embedded) {
+    if navigationStopped {
+      navViewController?.view.frame = bounds
+    } else if navViewController == nil && !embedding && !embedded {
       embed()
     } else {
       navViewController?.view.frame = bounds
@@ -197,21 +221,37 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   }
 
   public override func removeFromSuperview() {
+    stopNavigation()
     super.removeFromSuperview()
-    // cleanup and teardown any existing resources
-    self.navViewController?.removeFromParent()
+    NotificationCenter.default.removeObserver(self, name: .navigationSettingsDidChange, object: nil)
+    removePreviewMap()
+    NotificationCenter.default.removeObserver(self, name: .navigationCameraStateDidChange, object: nil)
+  }
 
-    // MARK: End CarPlay Navigation
+  /// Stops guidance, location updates, and connector work. Safe to call more than once.
+  /// A new view instance is required to navigate again.
+  @objc func stopNavigation() {
+    guard !navigationStopped else { return }
+    navigationStopped = true
+    waitingForConnectorLocation = false
+    connectorLocationManager.stopUpdatingLocation()
+    connectorLocationManager.delegate = nil
+    cancelStartupTimeouts()
+    cancelAutoResume()
+    cameraChangeToken?.cancel()
+    cameraChangeToken = nil
+    navViewController?.navigationService.stop()
+    if let controller = navViewController {
+      controller.willMove(toParent: nil)
+      controller.view.removeFromSuperview()
+      controller.removeFromParent()
+      navViewController = nil
+    }
     if let carPlayNavigation = UIApplication.shared.delegate as? MapboxCarPlayNavigationDelegate {
       carPlayNavigation.endNavigation()
     }
-    NotificationCenter.default.removeObserver(self, name: .navigationSettingsDidChange, object: nil)
-    cameraChangeToken?.cancel()
-    cameraChangeToken = nil
-    removePreviewMap()
-    cancelStartupTimeouts()
-    cancelAutoResume()
-    NotificationCenter.default.removeObserver(self, name: .navigationCameraStateDidChange, object: nil)
+    embedding = false
+    embedded = true
   }
 
   private func makeRouteOptions() -> NavigationRouteOptions? {
@@ -247,6 +287,7 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   }
 
   private func embed() {
+    guard !navigationStopped else { return }
     guard let options = makeRouteOptions() else { return }
 
     let originCoordinate = CLLocationCoordinate2D(
@@ -304,7 +345,7 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   }
 
   private func beginNavigation(with response: IndexedRouteResponse) {
-    guard navViewController == nil else { return }
+    guard !navigationStopped, navViewController == nil else { return }
     guard let parentVC = parentViewController else {
       embedding = false
       return
@@ -329,15 +370,16 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
       addSubview(vc.view)
     }
     vc.didMove(toParent: parentVC)
-    vc.showsEndOfRouteFeedback = showsEndOfRouteFeedback
     vc.shouldManageApplicationIdleTimer = false
     navViewController = vc
+    applyNavigationChrome()
     updateStatusViewVisibility()
     installWaypointCalloutDismiss()
     observePausedCameraForAutoResume()
 
     embedding = false
     embedded = true
+    frameNavigationCamera(on: vc)
 
     if let carPlayNavigation = UIApplication.shared.delegate as? MapboxCarPlayNavigationDelegate {
       carPlayNavigation.startNavigation(with: self)
@@ -370,6 +412,7 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
       insertSubview(created, at: 0)
       previewMapView = created
       mapView = created
+      previewCameraApplied = false
       previewStyleToken = created.mapboxMap.onNext(event: .styleLoaded) { [weak self, weak created] _ in
         self?.previewStyleWatchdog?.cancel()
         self?.framePreviewMap(created)
@@ -389,6 +432,43 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
     if mapView.mapboxMap.style.isLoaded {
       framePreviewMap(mapView)
     }
+    applyMapOrnaments(on: mapView)
+  }
+
+  /// Applies visibility after the navigation controller is on screen.
+  /// `showsReportFeedback` also hides the report button and the end-of-route sheet,
+  /// so those two props are applied again afterwards.
+  private func applyNavigationChrome() {
+    applyMapOrnaments(on: previewMapView)
+    guard let controller = navViewController else { return }
+    controller.showsContinuousAlternatives = showContinuousAlternatives
+    controller.showsReportFeedback = showsReportFeedback
+    controller.showsEndOfRouteFeedback = showsEndOfRouteFeedback
+    if reportButton == nil, let buttons = controller.floatingButtons, buttons.count >= 3 {
+      reportButton = buttons[2]
+    }
+    reportButton?.isHidden = !showReportButton
+    controller.navigationView.bottomBannerContainerView.isHidden = !showBottomBanner
+    applyMapOrnaments(on: controller.navigationMapView?.mapView)
+  }
+
+  private func applyMapOrnaments(on mapView: MapView?) {
+    guard let mapView else { return }
+    var options = mapView.ornaments.options
+    options.logo.visibility = showMapboxLogo ? .visible : .hidden
+    options.attributionButton.visibility = showAttributionButton ? .visible : .hidden
+    mapView.ornaments.options = options
+  }
+
+  /// A saved route opens in overview so the whole line is visible. Live guidance
+  /// still follows the puck.
+  private func frameNavigationCamera(on controller: NavigationViewController) {
+    guard let camera = controller.navigationMapView?.navigationCamera else { return }
+    if customizedRoute && !guidingOnConnector {
+      camera.moveToOverview()
+      return
+    }
+    camera.follow()
   }
 
   private func framePreviewMap(_ mapView: MapView?) {
@@ -970,7 +1050,7 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   }
 
   public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-    guard waitingForConnectorLocation,
+    guard !navigationStopped, waitingForConnectorLocation,
           let location = locations.last,
           let saved = savedDriveResponse,
           let options = savedDriveOptions,
@@ -986,7 +1066,7 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   }
 
   public func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-    guard waitingForConnectorLocation else { return }
+    guard !navigationStopped, waitingForConnectorLocation else { return }
     beginSavedDriveBecauseLocationUnavailable("Location is unavailable. Starting the saved route.")
   }
 
@@ -1357,6 +1437,9 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   }
 
   private func scheduleAutoResume() {
+    if customizedRoute && !guidingOnConnector {
+      return
+    }
     guard let camera = navViewController?.navigationMapView?.navigationCamera else { return }
     switch camera.state {
     case .following, .transitionToFollowing:
@@ -1390,6 +1473,9 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
   }
 
   private func followCameraForDriveStart() {
+    if customizedRoute && !guidingOnConnector {
+      return
+    }
     guard !didRequestInitialCameraFollow else { return }
     guard let camera = navViewController?.navigationMapView?.navigationCamera else { return }
     switch camera.state {

@@ -1,13 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { Permission, TextStyle, ViewStyle } from 'react-native';
 import {
+  findNodeHandle,
   PermissionsAndroid,
   Platform,
   StyleSheet,
   Text,
+  UIManager,
   View,
 } from 'react-native';
-import type { MapboxNavigationProps } from './types';
+import type { MapboxNavigationProps, MapboxNavigationRef } from './types';
 import MapboxNavigationView from './MapboxNavigationViewNativeComponent';
 
 const permissions: Array<Permission> =
@@ -18,7 +20,21 @@ const permissions: Array<Permission> =
       ]
     : ['android.permission.ACCESS_FINE_LOCATION'];
 
-const MapboxNavigation: React.FC<MapboxNavigationProps> = (props) => {
+const MapboxNavigation = React.forwardRef<
+  MapboxNavigationRef,
+  MapboxNavigationProps
+>(function MapboxNavigation(props, ref) {
+  const nativeRef = useRef<React.ElementRef<typeof MapboxNavigationView>>(null);
+
+  useImperativeHandle(ref, () => ({
+    stopNavigation() {
+      const reactTag = findNodeHandle(nativeRef.current);
+      if (reactTag == null) {
+        return;
+      }
+      UIManager.dispatchViewManagerCommand(reactTag, 'stopNavigation', []);
+    },
+  }));
   const [prepared, setPrepared] = useState(false);
   const [error, setError] = useState<string | undefined>();
 
@@ -87,9 +103,15 @@ const MapboxNavigation: React.FC<MapboxNavigationProps> = (props) => {
     onCancelNavigation,
     onError,
     travelMode,
-    customizedRoute = false,
+    customizedRoute = true,
     showUserName = false,
     directionsResponse,
+    showContinuousAlternatives = true,
+    showReportButton = true,
+    showsReportFeedback = true,
+    showBottomBanner = true,
+    showMapboxLogo = true,
+    showAttributionButton = true,
     ...rest
   } = props;
 
@@ -103,6 +125,7 @@ const MapboxNavigation: React.FC<MapboxNavigationProps> = (props) => {
   return (
     <View style={style}>
       <MapboxNavigationView
+        ref={nativeRef}
         style={styles.mapbox}
         distanceUnit={distanceUnit}
         startOrigin={[startOrigin.longitude, startOrigin.latitude]}
@@ -119,11 +142,18 @@ const MapboxNavigation: React.FC<MapboxNavigationProps> = (props) => {
         customizedRoute={customizedRoute}
         showUserName={showUserName}
         directionsResponse={directionsResponseJson}
+        showContinuousAlternatives={showContinuousAlternatives}
+        showBottomBanner={showBottomBanner}
+        showMapboxLogo={showMapboxLogo}
+        showAttributionButton={showAttributionButton}
+        {...(Platform.OS === 'ios'
+          ? { showReportButton, showsReportFeedback }
+          : {})}
         {...rest}
       />
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   mapbox: {

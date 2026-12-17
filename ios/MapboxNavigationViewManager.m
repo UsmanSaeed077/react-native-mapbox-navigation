@@ -35,5 +35,13 @@ RCT_EXPORT_VIEW_PROPERTY(customizedRoute, BOOL)
 RCT_EXPORT_VIEW_PROPERTY(showUserName, BOOL)
 RCT_EXPORT_VIEW_PROPERTY(hideStatusView, BOOL)
 RCT_EXPORT_VIEW_PROPERTY(directionsResponse, NSString)
+RCT_EXPORT_VIEW_PROPERTY(showContinuousAlternatives, BOOL)
+RCT_EXPORT_VIEW_PROPERTY(showReportButton, BOOL)
+RCT_EXPORT_VIEW_PROPERTY(showsReportFeedback, BOOL)
+RCT_EXPORT_VIEW_PROPERTY(showBottomBanner, BOOL)
+RCT_EXPORT_VIEW_PROPERTY(showMapboxLogo, BOOL)
+RCT_EXPORT_VIEW_PROPERTY(showAttributionButton, BOOL)
+
+RCT_EXTERN_METHOD(stopNavigation:(nonnull NSNumber *)reactTag)
 
 @end

@@ -2,6 +2,7 @@ import { Button, NativeModules, StyleSheet, Text, View } from 'react-native';
 
 import MapboxNavigation from '@pawan-pk/react-native-mapbox-navigation';
 import { useEffect, useRef, useState } from 'react';
+import type { MapboxNavigationRef } from '@pawan-pk/react-native-mapbox-navigation';
 import useRandomUsers from './realTimeList';
 
 const { ParticipantsManager } = NativeModules;
@@ -43,6 +44,7 @@ const waypoints = routePoints?.slice(1, -1).map((point) => ({
 
 export default function App() {
   const [navigating, setNavigating] = useState(false);
+  const navigationRef = useRef<MapboxNavigationRef>(null);
   const participants = useRandomUsers(); // This changes over time
 
   // 🆕 keep track of last synced participants
@@ -83,7 +85,14 @@ export default function App() {
 
   return (
     <MapboxNavigation
+      ref={navigationRef}
       customizedRoute
+      showContinuousAlternatives
+      showReportButton={false}
+      showsReportFeedback={false}
+      showBottomBanner
+      showMapboxLogo
+      showAttributionButton
       directionsResponse={directionsResponse}
       startOrigin={startOrigin}
       destination={destination}
@@ -99,6 +108,7 @@ export default function App() {
       hideStatusView={false}
       showUserName
       onCancelNavigation={() => {
+        navigationRef.current?.stopNavigation();
         setNavigating(false);
       }}
       onArrive={(point) => {
