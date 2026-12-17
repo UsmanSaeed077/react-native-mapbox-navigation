@@ -87,12 +87,12 @@ export default function App() {
     <MapboxNavigation
       ref={navigationRef}
       customizedRoute
-      showContinuousAlternatives
+      showContinuousAlternatives={false}
       showReportButton={false}
       showsReportFeedback={false}
-      showBottomBanner
-      showMapboxLogo
-      showAttributionButton
+      showBottomBanner={true}
+      showMapboxLogo={false}
+      showAttributionButton={false}
       directionsResponse={directionsResponse}
       startOrigin={startOrigin}
       destination={destination}

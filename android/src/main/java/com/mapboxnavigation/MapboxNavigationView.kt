@@ -825,6 +825,9 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
       binding.routeOverview.showTextAndExtend(BUTTON_ANIMATION_DURATION)
     }
     binding.routeOverview.setOnClickListener {
+      if (!showContinuousAlternatives) {
+        return@setOnClickListener
+      }
       userPausedFollow = true
       navigationCamera.requestNavigationCameraToOverview()
       binding.recenter.showTextAndExtend(BUTTON_ANIMATION_DURATION)
@@ -2011,7 +2014,7 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
 
     // show UI elements
     binding.soundButton.visibility = VISIBLE
-    binding.routeOverview.visibility = VISIBLE
+    applyAlternativeRouteButton()
     binding.tripProgressCard.visibility = if (showBottomBanner) VISIBLE else INVISIBLE
 
     // move the camera to overview when new route is available
@@ -2328,11 +2331,22 @@ class MapboxNavigationView(private val context: ThemedReactContext) :
     scheduleNavigation()
   }
 
+  private fun applyAlternativeRouteButton() {
+    if (navigationStopped) {
+      return
+    }
+    val navigating = primaryNavigationRoute != null || tripSessionStarted
+    binding.routeOverview.visibility =
+      if (showContinuousAlternatives && navigating) View.VISIBLE else View.GONE
+  }
+
   fun setShowContinuousAlternatives(value: Boolean) {
     if (showContinuousAlternatives == value) {
+      applyAlternativeRouteButton()
       return
     }
     showContinuousAlternatives = value
+    applyAlternativeRouteButton()
     if (navigationStopped || customizedRoute) {
       clearAlternativeRouteLines()
       return

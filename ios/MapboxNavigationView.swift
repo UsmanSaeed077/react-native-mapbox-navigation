@@ -80,6 +80,8 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
     didSet { applyNavigationChrome() }
   }
   private weak var reportButton: UIButton?
+  private weak var overviewButton: UIButton?
+  private var resumeButtonBottomConstraint: NSLayoutConstraint?
   private var navigationStopped = false
   @objc var showCancelButton: Bool = false
   @objc var hideStatusView: Bool = false {
@@ -213,6 +215,9 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
 
     if hideStatusView {
       updateStatusViewVisibility()
+    }
+    if let navigationView = navViewController?.navigationView {
+      updateResumeButton(on: navigationView)
     }
   }
 
@@ -444,13 +449,97 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
     controller.showsContinuousAlternatives = showContinuousAlternatives
     controller.showsReportFeedback = showsReportFeedback
     controller.showsEndOfRouteFeedback = showsEndOfRouteFeedback
-    if reportButton == nil, let buttons = controller.floatingButtons, buttons.count >= 3 {
-      reportButton = buttons[2]
+    if let buttons = controller.floatingButtons {
+      if overviewButton == nil, !buttons.isEmpty {
+        overviewButton = buttons[0]
+      }
+      if reportButton == nil, buttons.count >= 3 {
+        reportButton = buttons[2]
+      }
     }
     reportButton?.isHidden = !showReportButton
+    applyAlternativeRouteButton()
     controller.navigationView.bottomBannerContainerView.isHidden = !showBottomBanner
+    updateResumeButton(on: controller.navigationView)
     applyMapOrnaments(on: controller.navigationMapView?.mapView)
   }
+
+  /// The overview control is the Show Alternative Route button.
+  /// iOS hides it while the camera is already in overview, so re-apply after that.
+  private func applyAlternativeRouteButton() {
+    if overviewButton == nil, let buttons = navViewController?.floatingButtons, !buttons.isEmpty {
+      overviewButton = buttons[0]
+    }
+    overviewButton?.isHidden = !showContinuousAlternatives
+    overviewButton?.isUserInteractionEnabled = showContinuousAlternatives
+  }
+
+  /// The SDK pins Resume to the banner top, so hiding the banner leaves it floating.
+  /// Keep it above the banner, or 20pt from the bottom when the banner is hidden.
+  private func updateResumeButton(on navigationView: NavigationView) {
+    guard let button = navigationView.subviews.compactMap({ $0 as? ResumeButton }).first else { return }
+    styleResumeButton(button)
+    let foreign = navigationView.constraints.filter { constraint in
+      guard constraint !== resumeButtonBottomConstraint else { return false }
+      let pinsButtonBottom =
+        ((constraint.firstItem as? UIView) === button && constraint.firstAttribute == .bottom)
+        || ((constraint.secondItem as? UIView) === button && constraint.secondAttribute == .bottom)
+      return pinsButtonBottom
+    }
+    let target: NSLayoutYAxisAnchor = showBottomBanner
+      ? navigationView.bottomBannerContainerView.topAnchor
+      : navigationView.bottomAnchor
+    let spacing: CGFloat = showBottomBanner ? -10 : -20
+    if foreign.isEmpty,
+       let current = resumeButtonBottomConstraint,
+       current.isActive,
+       current.constant == spacing,
+       current.secondAnchor === target {
+      return
+    }
+    foreign.forEach { $0.isActive = false }
+    resumeButtonBottomConstraint?.isActive = false
+    let constraint = button.bottomAnchor.constraint(equalTo: target, constant: spacing)
+    constraint.isActive = true
+    resumeButtonBottomConstraint = constraint
+  }
+
+  private func styleResumeButton(_ button: ResumeButton) {
+    let imageView = button.subviews.compactMap { $0 as? UIImageView }.first
+    let label = button.subviews.compactMap { $0 as? UILabel }.first
+    label?.text = "Re-center"
+    imageView?.image = Self.androidRecenterImage
+    imageView?.contentMode = .scaleAspectFit
+    imageView?.tintColor = button.tintColor
+    if imageView?.constraints.contains(where: { $0.identifier == "recenter-center-y" }) != true {
+      let imageCenter = imageView?.centerYAnchor.constraint(equalTo: button.centerYAnchor)
+      imageCenter?.identifier = "recenter-center-y"
+      imageCenter?.isActive = true
+      let labelCenter = label?.centerYAnchor.constraint(equalTo: button.centerYAnchor)
+      labelCenter?.identifier = "recenter-center-y"
+      labelCenter?.isActive = true
+    }
+  }
+
+  /// Same arrow as Android `mapbox_ic_recenter` (24×24 viewport).
+  private static let androidRecenterImage: UIImage = {
+    let size = CGSize(width: 24, height: 24)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = UIScreen.main.scale
+    let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+      let path = UIBezierPath()
+      path.move(to: CGPoint(x: 12, y: 2))
+      path.addLine(to: CGPoint(x: 4.5, y: 20.29))
+      path.addLine(to: CGPoint(x: 5.21, y: 21))
+      path.addLine(to: CGPoint(x: 12, y: 18))
+      path.addLine(to: CGPoint(x: 18.79, y: 21))
+      path.addLine(to: CGPoint(x: 19.5, y: 20.29))
+      path.close()
+      UIColor.black.setFill()
+      path.fill()
+    }
+    return image.withRenderingMode(.alwaysTemplate)
+  }()
 
   private func applyMapOrnaments(on mapView: MapView?) {
     guard let mapView else { return }
@@ -1424,6 +1513,9 @@ public class MapboxNavigationView: UIView, NavigationViewControllerDelegate, Par
       cancelAutoResume()
     case .idle, .overview, .transitionToOverview:
       scheduleAutoResume()
+    }
+    DispatchQueue.main.async { [weak self] in
+      self?.applyAlternativeRouteButton()
     }
   }
 
